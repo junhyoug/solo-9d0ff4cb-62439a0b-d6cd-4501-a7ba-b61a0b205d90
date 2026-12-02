@@ -16,9 +16,12 @@ COPY app ./app
 COPY sample-images ./sample-images
 
 # Run as a non-root user; the image directory is additionally mounted
-# read-only in docker-compose.yml.
+# read-only in docker-compose.yml.  /data/state is the writable verify
+# progress directory (backed by a named volume in compose); creating it
+# here makes Docker initialize the named volume with appuser ownership.
 RUN useradd --system --uid 10001 appuser \
-    && chown -R appuser:appuser /app
+    && mkdir -p /data/state \
+    && chown -R appuser:appuser /app /data/state
 USER appuser
 
 EXPOSE 8000

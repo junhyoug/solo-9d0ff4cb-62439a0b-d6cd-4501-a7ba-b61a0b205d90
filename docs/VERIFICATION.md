@@ -1,78 +1,85 @@
 # 交付核对与实测记录
 
-日期：2026-12-01　工作区：`/workspace`（git 初始提交为空树 `a897b10`，本次全部为新增文件）
+日期：2026-12-02　工作区：`/workspace`（本次在既有预读服务上新增**核验进度 API**）
 
-## 1. 交付物清单
+## 1. 交付物清单（本次新增/修改）
 
 | 路径 | 说明 |
 | --- | --- |
-| `app/engine.py` | 预读引擎：读点推进、两块窗口、块号合并、跳读保留/丢弃、容量不变量、世代复位 |
-| `app/blocks.py` | `FileSource`（O_RDONLY + pread）、`PatternSource`、`InstrumentedBackend`（计数/日志/闸门挂钩） |
-| `app/gate.py` | 一次性闸门：暂停/放行一笔（可指定块）预读 |
-| `app/main.py` | FastAPI 路由、错误形态、lifespan、控制台挂载 |
-| `app/schemas.py` | 请求模型与校验 |
-| `app/static/index.html` | 中文浏览器控制台（暂停/放行/取块/跳读/计数/日志） |
-| `sample-images/sample-disk.img` | 确定性样例镜像 32×4096=131072 B（`scripts/make_sample_image.py` 生成） |
-| `scripts/e2e_demo.py` | 对活体服务的 45 项断言实测脚本 |
-| `scripts/make_sample_image.py` | 样例镜像生成器（与 `block_pattern` 单一事实源） |
-| `tests/` | 15 个 pytest（引擎 8 + API 7） |
-| `Dockerfile` / `docker-compose.yml` / `.dockerignore` | 容器化交付（非 root、只读挂载、healthcheck） |
-| `requirements.txt` / `requirements-dev.txt` / `pyproject.toml` | 依赖与 pytest 配置 |
-| `README.md` | 实现说明、API、试用步骤、结果与余项 |
-| `docs/e2e-run.txt` / `docs/pytest-run.txt` | 原始实测输出 |
+| `app/verify.py`（新） | `VerificationTracker`：取块凭据（运行内有效）、幂等确认、待补扫区间合并、原子落盘 + fsync、镜像 stat 身份识别与跨重启恢复、演示插桩（落盘延迟/一次性写失败） |
+| `app/main.py`（改） | `next` 响应附 `receipt`；新增 `POST /v1/verify/confirm`、`GET /v1/verify/progress`、`POST /v1/verify/reset`、`POST /v1/control/verify-io`；`create_app` 接入 tracker（`VERIFY_STATE_PATH`） |
+| `app/schemas.py`（改） | `ConfirmRequest`、`VerifyIORequest` |
+| `app/static/index.html`（改） | 控制台新增“核验进度 · 待补扫清单”面板（进度、区间、凭据确认、清空） |
+| `Dockerfile`（改） | 新建 `/data/state` 并 chown 给非 root 用户（命名卷初始化属主用） |
+| `docker-compose.yml`（改） | `VERIFY_STATE_PATH=/data/state/verify-progress.json` + `verify-state` 命名卷 |
+| `tests/test_verify.py`（新） | 12 个核验进度 pytest |
+| `scripts/e2e_demo.py`（改） | 新增场景 C（24 项断言）：凭据/乱序/重发/区间/跳读补扫/写失败/落盘期间取块 |
+| `scripts/e2e_persistence.py`（新） | 自起自停 3 次服务：重启恢复、旧凭据失效、同路径同大小换镜像从空进度（18 项断言） |
+| `docs/e2e-persistence-run.txt`（新） | 持久化 E2E 原始输出 |
+| `docs/pytest-run.txt` / `docs/e2e-run.txt`（重生成） | 27 passed / 69 PASS |
+| `README.md`（改） | 需求对照、API 一览、实现要点 §7.4、实测 §7.5、余项 §8 |
+
+既有预读能力（`app/engine.py`、`app/blocks.py`、`app/gate.py`）未改动语义。
 
 ## 2. 核对命令与结果
 
 | 核对项 | 命令 | 结果 |
 | --- | --- | --- |
 | 语法编译 | `python -m compileall -q app scripts tests` | `compileall OK` |
-| 单元/集成测试 | `python -m pytest -q` | **15 passed**（`docs/pytest-run.txt`） |
-| Compose 配置 | PyYAML 解析 `docker-compose.yml` + 挂载源存在性检查 | `docker-compose.yml: OK`，服务 `prefetch-api`，端口 `8000:8000`，挂载 `./sample-images:/data/images:ro`，源文件存在 |
-| 依赖锁定解析 | `pip install --dry-run -r requirements.txt` | 解析通过（fastapi 0.165.0 / uvicorn 0.55.0 及依赖齐备） |
-| 活体服务 | `IMAGE_PATH=$PWD/sample-images/sample-disk.img uvicorn app.main:app --host 127.0.0.1 --port 8000` | `/healthz` 200；`/docs` 200（标题“盘镜像顺序校验预读 API - Swagger UI”）；OpenAPI 列出 11 个路径；日志无异常栈 |
-| 端到端实测 | `python scripts/e2e_demo.py http://127.0.0.1:8000` | **ALL 45 CHECKS PASSED**（`docs/e2e-run.txt`，退出码 0） |
-| 手工 curl 流程 | reset / pause(空 body) / next / status / seek 20 / next / release / status | 全部符合预期（见 README §7.4） |
+| 单元/集成测试 | `python -m pytest -q` | **27 passed**（`docs/pytest-run.txt`） |
+| 活体服务 | `IMAGE_PATH=... VERIFY_STATE_PATH=/tmp/verify-state/verify-progress.json uvicorn app.main:app --port 8000` | `/healthz` 200；`/docs` 200；OpenAPI 列出 15 个路径（含 4 个新路由）；日志无异常栈（仅预期 409 与注入的 500） |
+| 端到端实测 | `python scripts/e2e_demo.py http://127.0.0.1:8000` | **ALL 69 CHECKS PASSED**（`docs/e2e-run.txt`） |
+| 重启/换镜像实测 | `python scripts/e2e_persistence.py` | **ALL 18 CHECKS PASSED**（`docs/e2e-persistence-run.txt`） |
+| Compose 配置 | PyYAML 解析 + 挂载源存在性 + 命名卷声明 | `prefetch-api` 服务，端口 `8000:8000`，`./sample-images:/data/images:ro` + `verify-state:/data/state`，`VERIFY_STATE_PATH` 已设置 |
+| 依赖锁定解析 | `pip install -r requirements-dev.txt`（干净 venv） | 解析通过（fastapi 0.165.0 / uvicorn 0.55.0 / httpx 0.29.0 / pytest 9.2.0） |
 
 > 说明：本沙箱无 Docker 二进制/daemon 且无 root，未能执行 `docker compose up --build`；
 > 已用 Python 3.11.2 + 与 `requirements.txt` 相同版本的依赖运行 Dockerfile 中同款
-> uvicorn 命令完成全部实测。Docker 路径为交付方在有 Docker 的环境执行
-> `docker compose up --build` 做最终验收。
+> uvicorn 命令完成全部实测；重启场景由 `e2e_persistence.py` 以独立进程启停模拟
+> （与容器重启等价：新进程、同一镜像路径、同一状态文件）。Docker 路径为交付方在
+> 有 Docker 的环境执行 `docker compose up --build` 做最终验收。
 
-## 3. 关键语义的实测证据
+## 3. 关键语义的实测证据（核验进度）
 
-1. **顺序取块并推进**：连续 `POST /v1/blocks/next` 返回块号 0,1,2,3…，
-   `pointer_before→pointer_after` 正确；耗尽 2 块的小镜像时第三次返回
-   `409 {"detail":{"code":"END_OF_IMAGE",...}}`（`test_seek_validation_and_eof`）。
-2. **预读复用、不重复读盘**：取块 0 后 settle，`disk_reads=3`（块 0 demand +
-   预读 1、2）；取块 1/2 均为 `prefetch-ready`；消费 0..3 后读盘日志块序列
-   `[0,1,2,3,4,5]` 且每块恰好 1 次。引擎级测试对 16 块镜像顺序取完，
-   `sorted(read_indices)==list(range(16))`、`read_count==16`。
-3. **容量 ≤ 2**：64 块慢盘（每读 2 ms）+ 后台 0.5 ms 采样，采样最大值 ≤ 2，
-   引擎记录 `max_occupancy_observed==2`；HTTP 全流程各时刻 `active_count<=2`。
-4. **跳读保留新范围内预读**：窗口 {1,2} 就绪后 `seek(2)` →
-   `retained_blocks=[2]`、`discarded_blocks=[1]`、`started_prefetch=[3]`；
-   随后取块 2 仍为 `prefetch` 且块 2 读盘计数仍为 1。
-5. **范围外晚到丢弃**：HTTP 场景武装 `block=1`，块 1 被闸门暂停（
-   `paused_block=1, inflight=[1]`）、块 2 已 `ready`；`seek(16)` →
-   `discarded=[1,2]`；放行块 1 后 `late_discarded_results=1`，块 2 计
-   `dropped_ready_blocks=1`。引擎级脚本后端把块 1、2 的读事件按住，
-   seek(16) 后 `next(16)` 在旧 hold 未释放时返回（断言 <3 s，实测毫秒级），
-   释放后 `late_discarded==2`。
-6. **旧预读未结束不挡新首块**：E2E 中跳后取块 16 耗时 **2.0 ms**，返回时
-   闸门状态仍为 `paused_block=1`；响应 `served_from=prefetch-ready`、
-   内容解出块号 16。
-7. **暂停/放行控制面**：指定块武装、空 body 武装（落在首个预读块）、
-   暂停中重复武装 → 409、无暂停时 release → `released=false`、reset 清零
-   并放行闸门，均有测试/实测覆盖。
-8. **只读镜像**：默认 Compose 与实测均使用 `sample-disk.img`，以
-   `O_RDONLY`/`pread` 打开，API 报告 `read_only=true`，Compose 挂载 `:ro`，
-   容器非 root 运行。
+1. **取块附凭据**：`next` 响应含 `receipt`（`rcpt-<run>-<seq>-<rand>`）；E2E 场景 A/C
+   均断言存在且格式正确。
+2. **乱序确认 + 重发幂等**：取块 0..3 后按 3、0、1 顺序确认成功；重发块 0 凭据返回
+   `already_confirmed=true`，`confirmed_count` 保持 3（同一块只记一次）。
+3. **凭据仅本次运行有效**：伪造凭据 404 `UNKNOWN_RECEIPT`；持久化 E2E 运行 B 中
+   run A 的真实凭据同样 404（凭据不持久化）。
+4. **未确认块合并为连续区间**：确认 {0,1,3} 后 `pending_ranges=[{2,2},{4,31}]`；
+   确认 {0,2} 后 `confirmed_ranges=[{0,0},{2,2}]`；区间随确认实时收缩。
+5. **跳读补扫**：块 2“校验失败”留在清单 → 按 `pending_ranges[0].start` seek 回块 2
+   → 重取（**新凭据**，旧凭据也仍有效）→ 确认 → 清单变为 `[{4,31}]`。
+6. **块只有确认成功才从清单去掉**：武装一次性写失败 → 确认返回 **500
+   `VERIFY_PERSIST_FAILED`**，`confirmed_count` 不变、块 4 仍在清单、状态文件未写入；
+   同一凭据重试 → 200 且计入。
+7. **等确认落盘时仍能取块**：落盘人为延迟 1.2 s，确认在后台线程进行，期间
+   `POST /v1/blocks/next` **155 ms** 返回（其中 150 ms 为脚本刻意等待确认进入落盘）；
+   慢确认最终 200 落盘。
+8. **重启恢复、无需重读镜像**：运行 A 确认 {0,2} 后停服；运行 B 同一镜像同一状态
+   文件启动，`restored=true`、`confirmed={0,2}`、待补扫从块 1 继续，且恢复时
+   `disk_reads=0`（身份识别只走 `os.stat`，未读镜像内容）。
+9. **同路径同大小新镜像 → 空进度**：停服期间用同字节数新文件 `replace` 原镜像，
+   运行 C `restored=false`（`image identity changed`）、`confirmed=0`、全镜像待扫；
+   新确认正常落盘，状态文件身份更新为新文件 inode。
+10. **持久化语义**：状态文件 JSON 含 `confirmed_ranges` 与镜像身份；写文件用
+    tmp + `os.replace` + 文件/目录 fsync；`VERIFY_STATE_PATH` 未设置时为纯内存模式
+    （`persistence="disabled"`，确认照常可用但不跨重启）。
 
-## 4. 已知余项
+## 4. 既有能力回归
+
+- 预读引擎 8 个引擎级测试 + 7 个 API 测试全部保持通过（27 = 15 旧 + 12 新）。
+- E2E 场景 A/B（顺序复用、暂停/跳读/晚到丢弃）逐字复跑通过，关键数字与上一版一致
+  （跳后首块 2.1 ms、每块读计数 `{0:1,1:1,2:1,16:1,17:1,18:1}` 等）。
+
+## 5. 已知余项
 
 - Docker Compose 实机启动未在本沙箱执行（无 Docker/root）；文件与配置已静态核对，
-  应用已按容器同款命令实测。
-- 闸门为演示插桩，只作用于预读路径；不模拟真实介质错误/延迟（另有
-  `SAMPLE_DELAY_MS` 可加延迟）。
-- 单进程单会话、无鉴权；面向本地可信环境。
+  应用已按容器同款命令实测（含重启/换镜像）。
+- 镜像身份基于 stat 元数据：同路径同大小**替换文件**必然识别；原地修改且复原
+  mtime 的极端伪装只能由 ctime/inode 兜底（本地可信环境定位，未做内容哈希——
+  需求明确要求“无需重读镜像”）。
+- 闸门与 `verify-io` 插桩为演示用途，只作用于预读/确认落盘路径。
+- 单进程单会话、无鉴权；凭据表驻留内存，随重启清空（进度本身持久化）。
 - 控制台页面未做浏览器自动化点击，但其调用的接口全部经 HTTP/E2E 验证。

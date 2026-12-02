@@ -1,0 +1,33 @@
+=== verify persistence E2E against http://127.0.0.1:8765 ===
+  tmp dir: /tmp/verify-persist-djcqzc2t  image: 131072 bytes (32 blocks)
+
+--- 运行 A：取块 + 乱序确认 + 重发，然后停服 ---
+  [PASS] run A: resend idempotent
+  [PASS] run A: confirmed {0,2} — [{'start': 0, 'end': 0, 'length': 1}, {'start': 2, 'end': 2, 'length': 1}]
+  [PASS] run A: persistence enabled
+  [PASS] state file written
+  state file: {"block_count": 32, "confirmed_ranges": [[0, 0], [2, 2]], "image": {"backend": "InstrumentedBackend", "block_count": 32, "block_size": 4096, "ctime_ns": 1796199976751289834, "device": 51, "inode": 11272366, "label": "fil…
+  [PASS] state file records confirmed ranges — [[0, 0], [2, 2]]
+
+--- 运行 B：同一镜像同一状态文件重启 -> 恢复进度，旧凭据失效 ---
+  restored progress: confirmed=2 ranges=[{'start': 0, 'end': 0, 'length': 1}, {'start': 2, 'end': 2, 'length': 1}] note=restored 2 confirmed block(s) from /tmp/verify-persist-djcqzc2t/state/verify-progress.json
+  [PASS] run B: progress restored
+  [PASS] run B: confirmed {0,2} restored
+  [PASS] run B: pending list resumes at block 1
+  [PASS] run B: restore needed NO image re-read (disk_reads=0) — disk_reads=0
+  [PASS] run B: receipt from run A rejected (run-scoped)
+  [PASS] run B: rescan block 1 confirmed
+  [PASS] run B: blocks 0..2 confirmed
+
+--- 停服期间：同路径、同大小的新镜像文件替换旧文件 ---
+  [PASS] replacement has identical size
+
+--- 运行 C：镜像身份已变 -> 从空进度开始 ---
+  fresh progress: confirmed=0 restored=False note=image identity changed; starting empty
+  [PASS] run C: old progress NOT restored
+  [PASS] run C: starts from empty progress
+  [PASS] run C: whole image pending again
+  [PASS] run C: new confirmations persist again
+  [PASS] run C: state file now tracks the NEW image
+
+=== ALL 18 CHECKS PASSED ===

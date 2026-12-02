@@ -59,6 +59,7 @@
           border: 1px solid var(--line); border-radius: 6px; padding: 2px 8px; }
   .pill.ready { color: var(--ok); border-color: rgba(62,207,142,.4); }
   .pill.flight { color: var(--warn); border-color: rgba(255,180,84,.4); }
+  button.ok { background: var(--ok); }
   #toast { position: fixed; right: 20px; bottom: 20px; max-width: 420px; background: var(--panel2);
            border: 1px solid var(--line); border-radius: 10px; padding: 12px 16px; font-size: 13px;
            box-shadow: 0 10px 30px rgba(0,0,0,.45); display: none; z-index: 10; }
@@ -139,7 +140,32 @@
         <input type="number" id="seekBlock" min="0" placeholder="例如 16" />
         <button class="secondary" onclick="seekTo()">seek 跳读</button>
       </div>
-      <div id="blockOut"><pre class="out">点击“取一块”查看返回块：来源（预读复用 / 在途合并 / 按需读盘）、SHA-256 与内容预览。</pre></div>
+      <div id="blockOut"><pre class="out">点击“取一块”查看返回块：来源（预读复用 / 在途合并 / 按需读盘）、SHA-256、取块凭据与内容预览。</pre></div>
+    </section>
+
+    <!-- 核验进度 / 待补扫清单 -->
+    <section class="card">
+      <h2>核验进度 · 待补扫清单</h2>
+      <div style="display:flex; align-items:baseline; gap:12px;">
+        <div class="big" id="verifyPct">–</div>
+        <div class="hint">已确认 <span class="mono" id="verifyConfirmed">–</span> /
+          <span class="mono" id="verifyTotal">–</span> 块
+          （<span class="mono" id="verifyPersist">–</span>）</div>
+      </div>
+      <div class="stat"><span class="k">待补扫区间（未确认）</span><span class="v pill-row" id="pendingRanges"></span></div>
+      <div class="stat"><span class="k">已确认区间</span><span class="v pill-row" id="confirmedRanges"></span></div>
+      <div class="stat"><span class="k">状态恢复</span><span class="v" id="verifyRestore">–</span></div>
+      <div class="row" style="margin-top:10px;">
+        <button class="ok" onclick="confirmLast()">确认上一块（用最近凭据）</button>
+        <button class="secondary" onclick="verifyReset()">清空进度</button>
+      </div>
+      <div class="row">
+        <label>凭据</label>
+        <input type="text" id="receiptInput" style="flex:1; min-width:180px; background:var(--bg); border:1px solid var(--line); color:var(--txt); border-radius:8px; padding:8px 10px; font-family:var(--mono); font-size:12px;" placeholder="rcpt-…（取块后自动填入）" />
+        <button class="secondary" onclick="confirmReceipt()">凭据确认</button>
+      </div>
+      <p class="hint">每次取块返回 <span class="mono">receipt</span>；校验通过后凭它确认。
+        可乱序、可重发，同一块只记一次；确认落盘失败会报错且不计入进度。</p>
     </section>
 
     <!-- 读盘日志 -->
@@ -160,6 +186,7 @@
 <script>
 const $ = (id) => document.getElementById(id);
 let lastBlock = null;
+let lastReceipt = null;
 
 function toast(msg, isErr) {
   const t = $('toast');
@@ -185,6 +212,14 @@ async function api(path, opts) {
 function pills(arr, cls) {
   if (!arr || !arr.length) return '<span class="hint">–</span>';
   return arr.map(i => `<span class="pill ${cls || ''}">${i}</span>`).join('');
+}
+
+function rangePills(ranges, cls) {
+  if (!ranges || !ranges.length) return '<span class="hint">（无）</span>';
+  return ranges.map(r => {
+    const label = r.start === r.end ? `${r.start}` : `${r.start}–${r.end}`;
+    return `<span class="pill ${cls || ''}">${label} <span class="hint">×${r.length}</span></span>`;
+  }).join('');
 }
 
 function hexPreview(b64, n) {
@@ -228,23 +263,62 @@ async function refresh() {
       <td>${r.duration_ms ?? '…'}</td></tr>`).join('');
     $('logBody').innerHTML = rows || '<tr><td colspan="6" class="hint">暂无记录</td></tr>';
   } catch (e) { /* polling errors are non-fatal */ }
+
+  try {
+    const v = await api('/v1/verify/progress');
+    $('verifyPct').textContent = `${v.percent}%`;
+    $('verifyConfirmed').textContent = v.confirmed_count;
+    $('verifyTotal').textContent = v.block_count;
+    $('verifyPersist').textContent = v.persistence === 'enabled' ? '已持久化' : '仅内存';
+    $('pendingRanges').innerHTML = rangePills(v.pending_ranges, 'flight');
+    $('confirmedRanges').innerHTML = rangePills(v.confirmed_ranges, 'ready');
+    $('verifyRestore').textContent = v.restore_note || '–';
+  } catch (e) { /* non-fatal */ }
 }
 
 async function nextBlock() {
   try {
     const r = await api('/v1/blocks/next', { method: 'POST' });
     lastBlock = r;
+    lastReceipt = r.receipt || null;
+    if (lastReceipt) $('receiptInput').value = lastReceipt;
     const srcCls = r.reused_prefetch ? 'ok' : 'bad';
     $('blockOut').innerHTML = `<pre class="out">块索引: ${r.block_index}
 来源: <span class="badge ${srcCls}">${r.served_from}</span>  reused_prefetch=${r.reused_prefetch}
 读点: ${r.pointer_before} → ${r.pointer_after}
 SHA-256: ${r.sha256}
+取块凭据: ${r.receipt}
 前 64 字节(hex): ${hexPreview(r.data_b64, 64)}
 本次后读盘次数: ${r.disk_reads}
 调度新预读: [${(r.schedule_started||[]).join(', ')}]</pre>`;
     toast(`已取块 ${r.block_index}（${r.served_from}），读盘累计 ${r.disk_reads}`);
     await refresh();
   } catch (e) { toast('取块失败: ' + e.message, true); }
+}
+
+async function confirmReceiptValue(receipt) {
+  if (!receipt) { toast('没有可用的取块凭据，请先取一块', true); return; }
+  try {
+    const r = await api('/v1/verify/confirm', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ receipt }),
+    });
+    toast(r.already_confirmed
+      ? `块 ${r.block_index} 此前已确认（同一块只记一次）`
+      : `块 ${r.block_index} 校验确认已落盘，待补扫 ${r.pending_count} 块`);
+    await refresh();
+  } catch (e) { toast('确认失败: ' + e.message, true); }
+}
+
+async function confirmLast() { await confirmReceiptValue(lastReceipt); }
+async function confirmReceipt() { await confirmReceiptValue($('receiptInput').value.trim()); }
+
+async function verifyReset() {
+  try {
+    await api('/v1/verify/reset', { method: 'POST' });
+    toast('核验进度已清空（凭据仍有效）');
+    await refresh();
+  } catch (e) { toast('清空进度失败: ' + e.message, true); }
 }
 
 async function seekTo() {

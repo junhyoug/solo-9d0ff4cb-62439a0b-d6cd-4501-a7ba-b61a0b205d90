@@ -10,12 +10,19 @@ services:
       # deterministic pattern as the built-in in-memory sample).
       IMAGE_PATH: /data/images/sample-disk.img
       SAMPLE_BLOCKS: "32"
+      # Verify progress state file: persisted on the named volume below so
+      # the confirmation progress survives container restarts.  Progress is
+      # keyed to the image's stat identity (path/size/inode/mtime/ctime) —
+      # a same-path, same-size replacement image starts from empty progress.
+      VERIFY_STATE_PATH: /data/state/verify-progress.json
       # Set GATE_HOLD_TIMEOUT_SECONDS to a small value if you want a
       # forgotten pause to auto-release (default 60s safety valve).
       GATE_HOLD_TIMEOUT_SECONDS: "60"
     volumes:
       # Mount the image directory read-only into the container.
       - ./sample-images:/data/images:ro
+      # Writable, persistent verify-progress state (survives restarts).
+      - verify-state:/data/state
     restart: unless-stopped
     healthcheck:
       test:
@@ -27,3 +34,6 @@ services:
       timeout: 5s
       retries: 12
       start_period: 2s
+
+volumes:
+  verify-state:

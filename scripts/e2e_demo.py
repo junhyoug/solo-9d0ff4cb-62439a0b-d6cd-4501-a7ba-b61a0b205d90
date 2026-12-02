@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import base64
 import sys
+import threading
 import time
 
 import httpx
@@ -68,6 +69,9 @@ def main() -> int:
               f"reads={r0['disk_reads']}")
         check("first block is demand read", r0["served_from"] == "demand")
         check("content encodes block 0", block_index_from_b64(r0["data_b64"]) == 0)
+        check("next attaches a fetch receipt",
+              isinstance(r0.get("receipt"), str) and r0["receipt"].startswith("rcpt-"),
+              str(r0.get("receipt")))
 
         cli.post("/v1/control/wait-idle", json={"timeout": 5})
         st = cli.get("/v1/status").json()
@@ -191,7 +195,116 @@ def main() -> int:
                   f"count={counts.get(index)}")
 
         # ----------------------------------------------------------------
-        print("\n--- 场景 C：控制台与文档可访问 ---")
+        print("\n--- 场景 C：核验进度 · 凭据确认 · 待补扫清单 · 跳读补扫 · 落盘失败 ---")
+        cli.post("/v1/verify/reset")  # 进度跨重启持久化，先清零保证可复跑
+        cli.post("/v1/reset")
+
+        receipts: dict[int, str] = {}
+        for _ in range(4):
+            r = cli.post("/v1/blocks/next").json()
+            receipts[r["block_index"]] = r["receipt"]
+        check("fetched blocks 0..3 each with receipt", sorted(receipts) == [0, 1, 2, 3])
+
+        # 乱序确认 3、0、1；块 2 校验“失败”，留在待补扫清单里。
+        c3 = cli.post("/v1/verify/confirm", json={"receipt": receipts[3]}).json()
+        check("out-of-order confirm of block 3",
+              c3["confirmed"] is True and c3["block_index"] == 3)
+        cli.post("/v1/verify/confirm", json={"receipt": receipts[0]})
+        cli.post("/v1/verify/confirm", json={"receipt": receipts[1]})
+        prog = cli.get("/v1/verify/progress").json()
+        print(f"  progress: confirmed={prog['confirmed_count']} "
+              f"pending={prog['pending_ranges']} persistence={prog['persistence']}")
+        check("3 blocks confirmed out of order", prog["confirmed_count"] == 3)
+        check("unconfirmed blocks merged into ranges",
+              prog["pending_ranges"] == [
+                  {"start": 2, "end": 2, "length": 1},
+                  {"start": 4, "end": 31, "length": 28},
+              ], str(prog["pending_ranges"]))
+
+        # 重发同一凭据：幂等，同一块只记一次。
+        again = cli.post("/v1/verify/confirm", json={"receipt": receipts[0]}).json()
+        check("resent receipt is idempotent", again["already_confirmed"] is True)
+        check("block still counted once",
+              cli.get("/v1/verify/progress").json()["confirmed_count"] == 3)
+
+        # 未知凭据（不属于本次运行）-> 404。
+        unknown = cli.post("/v1/verify/confirm", json={"receipt": "rcpt-deadbeef-000000-00"})
+        check("unknown receipt -> 404", unknown.status_code == 404)
+        check("error code UNKNOWN_RECEIPT",
+              unknown.json()["detail"]["code"] == "UNKNOWN_RECEIPT")
+
+        # 跳读补扫：按待补扫清单 seek 回块 2 重取，用新凭据确认后移出清单。
+        target = prog["pending_ranges"][0]["start"]
+        sk = cli.post("/v1/seek", json={"block": target}).json()
+        check("seek back to first pending block", sk["seek"]["pointer_after"] == 2)
+        r2 = cli.post("/v1/blocks/next").json()
+        check("re-fetched failed block 2", r2["block_index"] == 2)
+        check("re-fetch mints a NEW receipt", r2["receipt"] != receipts[2])
+        c2 = cli.post("/v1/verify/confirm", json={"receipt": r2["receipt"]}).json()
+        check("block 2 confirmed after rescan", c2["confirmed"] is True)
+        prog = cli.get("/v1/verify/progress").json()
+        check("block 2 left the pending list only after confirm",
+              prog["pending_ranges"] == [{"start": 4, "end": 31, "length": 28}],
+              str(prog["pending_ranges"]))
+
+        if prog["persistence"] == "enabled":
+            # 进度写入失败：武装一次性失败 -> 确认报错且不计入；重试成功。
+            cli.post("/v1/seek", json={"block": 4})
+            r4 = cli.post("/v1/blocks/next").json()
+            arm = cli.post("/v1/control/verify-io", json={"fail_next": True}).json()
+            check("one-shot write failure armed", arm["fail_next_armed"] is True)
+            failed = cli.post("/v1/verify/confirm", json={"receipt": r4["receipt"]})
+            check("persist failure -> HTTP 500", failed.status_code == 500,
+                  str(failed.status_code))
+            check("error code VERIFY_PERSIST_FAILED",
+                  failed.json()["detail"]["code"] == "VERIFY_PERSIST_FAILED")
+            prog = cli.get("/v1/verify/progress").json()
+            check("failed confirmation NOT counted", prog["confirmed_count"] == 4,
+                  f"confirmed={prog['confirmed_count']}")
+            check("block 4 still heads the pending list",
+                  prog["pending_ranges"] == [{"start": 4, "end": 31, "length": 28}],
+                  str(prog["pending_ranges"]))
+            retry = cli.post("/v1/verify/confirm", json={"receipt": r4["receipt"]})
+            check("retry with same receipt succeeds", retry.status_code == 200)
+            check("block 4 counted after retry",
+                  cli.get("/v1/verify/progress").json()["confirmed_count"] == 5)
+
+            # 等确认落盘时仍能取块：落盘人为延迟 1.2s，确认在后台进行。
+            r5 = cli.post("/v1/blocks/next").json()
+            cli.post("/v1/control/verify-io", json={"delay_ms": 1200})
+            outcome: dict[str, int] = {}
+
+            def slow_confirm() -> None:
+                resp = cli.post("/v1/verify/confirm", json={"receipt": r5["receipt"]})
+                outcome["status"] = resp.status_code
+
+            worker = threading.Thread(target=slow_confirm)
+            t0 = time.monotonic()
+            worker.start()
+            time.sleep(0.15)  # 让确认先进入落盘（延迟窗口内）
+            r6 = cli.post("/v1/blocks/next").json()
+            dt = time.monotonic() - t0
+            print(f"  next during 1.2s persist -> block {r6['block_index']} in {dt*1000:.0f} ms")
+            check("next served while a confirm is persisting",
+                  r6["block_index"] == 6 and dt < 1.0, f"{dt:.2f}s")
+            worker.join(timeout=10)
+            check("slow confirm eventually persisted", outcome.get("status") == 200)
+            cli.post("/v1/control/verify-io", json={"delay_ms": 0})
+            prog = cli.get("/v1/verify/progress").json()
+            check("blocks 0..5 confirmed (6 not yet)",
+                  prog["confirmed_count"] == 6
+                  and prog["pending_ranges"][0]["start"] == 6,
+                  f"confirmed={prog['confirmed_count']}")
+        else:
+            print("  [SKIP] persistence disabled (VERIFY_STATE_PATH unset): "
+                  "write-failure / slow-persist checks skipped")
+
+        # 收尾清零，保证脚本可重复运行。
+        cli.post("/v1/verify/reset")
+        cli.post("/v1/reset")
+
+        # ----------------------------------------------------------------
+        print("\n--- 场景 D：控制台与文档可访问 ---")
         check("GET / (console) 200", cli.get("/").status_code == 200)
         check("GET /docs 200", cli.get("/docs").status_code == 200)
         check("GET /openapi.json 200", cli.get("/openapi.json").status_code == 200)

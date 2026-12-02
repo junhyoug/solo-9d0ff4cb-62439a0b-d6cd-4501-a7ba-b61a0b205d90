@@ -9,6 +9,7 @@
   next#0 -> index=0 served_from=demand reads=3
   [PASS] first block is demand read
   [PASS] content encodes block 0
+  [PASS] next attaches a fetch receipt — rcpt-d41ff790-000001-ada3af8e
   after settle: pointer=1 reads=3 ready=[1, 2] inflight=[]
   [PASS] prefetch 1,2 issued after block 0 — reads=3
   [PASS] window occupancy == 2
@@ -30,7 +31,7 @@
   arm pause target=1: {'armed': True, 'target_block': 1, 'paused': False, 'paused_block': None, 'hold_seq': None, 'hold_age_ms': None}
   [PASS] gate armed
   [PASS] block 0 consumed
-  [PASS] block 1 prefetch is paused — {'available': True, 'armed': False, 'target_block': None, 'paused': True, 'paused_block': 1, 'hold_seq': 1, 'hold_age_ms': 2.8}
+  [PASS] block 1 prefetch is paused — {'available': True, 'armed': False, 'target_block': None, 'paused': True, 'paused_block': 1, 'hold_seq': 1, 'hold_age_ms': 2.7}
   paused state: inflight=[1] ready=[2] reads=3
   [PASS] block 1 in flight
   [PASS] block 2 completed ready
@@ -60,9 +61,36 @@
   [PASS] block 16 read exactly once — count=1
   [PASS] block 17 read exactly once — count=1
 
---- 场景 C：控制台与文档可访问 ---
+--- 场景 C：核验进度 · 凭据确认 · 待补扫清单 · 跳读补扫 · 落盘失败 ---
+  [PASS] fetched blocks 0..3 each with receipt
+  [PASS] out-of-order confirm of block 3
+  progress: confirmed=3 pending=[{'start': 2, 'end': 2, 'length': 1}, {'start': 4, 'end': 31, 'length': 28}] persistence=enabled
+  [PASS] 3 blocks confirmed out of order
+  [PASS] unconfirmed blocks merged into ranges — [{'start': 2, 'end': 2, 'length': 1}, {'start': 4, 'end': 31, 'length': 28}]
+  [PASS] resent receipt is idempotent
+  [PASS] block still counted once
+  [PASS] unknown receipt -> 404
+  [PASS] error code UNKNOWN_RECEIPT
+  [PASS] seek back to first pending block
+  [PASS] re-fetched failed block 2
+  [PASS] re-fetch mints a NEW receipt
+  [PASS] block 2 confirmed after rescan
+  [PASS] block 2 left the pending list only after confirm — [{'start': 4, 'end': 31, 'length': 28}]
+  [PASS] one-shot write failure armed
+  [PASS] persist failure -> HTTP 500 — 500
+  [PASS] error code VERIFY_PERSIST_FAILED
+  [PASS] failed confirmation NOT counted — confirmed=4
+  [PASS] block 4 still heads the pending list — [{'start': 4, 'end': 31, 'length': 28}]
+  [PASS] retry with same receipt succeeds
+  [PASS] block 4 counted after retry
+  next during 1.2s persist -> block 6 in 155 ms
+  [PASS] next served while a confirm is persisting — 0.15s
+  [PASS] slow confirm eventually persisted
+  [PASS] blocks 0..5 confirmed (6 not yet) — confirmed=6
+
+--- 场景 D：控制台与文档可访问 ---
   [PASS] GET / (console) 200
   [PASS] GET /docs 200
   [PASS] GET /openapi.json 200
 
-=== ALL 45 CHECKS PASSED ===
+=== ALL 69 CHECKS PASSED ===

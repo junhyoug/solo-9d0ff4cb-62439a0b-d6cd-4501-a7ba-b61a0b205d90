@@ -32,3 +32,28 @@ class WaitIdleRequest(BaseModel):
         description="Also wait for abandoned out-of-range reads to finish "
         "and have their late results discarded.",
     )
+
+
+class ConfirmRequest(BaseModel):
+    receipt: str = Field(
+        ...,
+        min_length=1,
+        max_length=128,
+        description="取块凭据：/v1/blocks/next 返回的 receipt。"
+        "凭据仅在本次服务运行内有效，可乱序确认或重发，同一块只记一次。",
+    )
+
+
+class VerifyIORequest(BaseModel):
+    delay_ms: Optional[int] = Field(
+        default=None,
+        ge=0,
+        le=10000,
+        description="演示插桩：给每次确认落盘加的人为延迟（毫秒），"
+        "用于观察“等确认落盘时仍能取块”。",
+    )
+    fail_next: Optional[bool] = Field(
+        default=None,
+        description="演示插桩：武装一次性写入失败——下一次确认落盘报错 500 "
+        "且该次确认不计入进度。",
+    )

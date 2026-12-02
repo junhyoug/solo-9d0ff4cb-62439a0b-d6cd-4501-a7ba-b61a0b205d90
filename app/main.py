@@ -24,7 +24,8 @@ from fastapi.staticfiles import StaticFiles
 from .blocks import build_backend
 from .engine import ImageEOFError, PrefetchEngine
 from .gate import GateBusyError
-from .schemas import PauseRequest, SeekRequest, WaitIdleRequest
+from .schemas import ConfirmRequest, PauseRequest, SeekRequest, VerifyIORequest, WaitIdleRequest
+from .verify import ConfirmPersistError, UnknownReceiptError, VerificationTracker
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -42,6 +43,17 @@ API_DESCRIPTION = """
   晚到即丢弃。
 - 内置样例后端带闸门：`POST /v1/control/pause` 暂停一笔预读，
   `POST /v1/control/release` 放行；`GET /v1/status` 查看实际读盘次数。
+
+核验进度（待补扫清单）：
+
+- 每次 `POST /v1/blocks/next` 成功都附一个**取块凭据** `receipt`
+  （仅本次服务运行内有效）。
+- 块内容校验通过后，凭 receipt 调 `POST /v1/verify/confirm` 确认；
+  可乱序、可重发，同一块只记一次。
+- `GET /v1/verify/progress` 返回进度与**未确认块的连续区间**
+  （待补扫清单）；块只有确认成功（状态落盘）后才从清单去掉。
+- 设置 `VERIFY_STATE_PATH` 后进度跨重启恢复（按镜像 stat 身份识别，
+  无需重读镜像；同路径同大小的新镜像文件会从空进度开始）。
 """
 
 
@@ -54,11 +66,14 @@ async def lifespan(app: FastAPI):
         engine.shutdown()
 
 
-def create_app(engine: Optional[PrefetchEngine] = None) -> FastAPI:
+def create_app(
+    engine: Optional[PrefetchEngine] = None,
+    verify_tracker: Optional[VerificationTracker] = None,
+) -> FastAPI:
     app = FastAPI(
         title=API_TITLE,
         description=API_DESCRIPTION,
-        version="1.0.0",
+        version="1.1.0",
         lifespan=lifespan,
         docs_url="/docs",
         redoc_url="/redoc",
@@ -70,6 +85,13 @@ def create_app(engine: Optional[PrefetchEngine] = None) -> FastAPI:
         engine = PrefetchEngine(backend)
     app.state.engine = engine
     app.state.backend = engine.backend
+
+    if verify_tracker is None:
+        verify_tracker = VerificationTracker.for_backend(
+            engine.backend,
+            os.environ.get("VERIFY_STATE_PATH", "").strip() or None,
+        )
+    app.state.verify = verify_tracker
 
     if STATIC_DIR.is_dir():
         app.mount(
@@ -159,7 +181,7 @@ def create_app(engine: Optional[PrefetchEngine] = None) -> FastAPI:
     @app.post(
         "/v1/blocks/next",
         tags=["verifier"],
-        summary="校验器取一块 4 KiB：返回读点处块并推进读点",
+        summary="校验器取一块 4 KiB：返回读点处块、推进读点并附取块凭据",
     )
     def next_block(request: Request) -> Dict[str, Any]:
         engine = get_engine(request)
@@ -175,7 +197,10 @@ def create_app(engine: Optional[PrefetchEngine] = None) -> FastAPI:
                     "block_count": exc.block_count,
                 },
             ) from exc
-        return block_envelope(engine, result)
+        envelope = block_envelope(engine, result)
+        # 每次成功取块都附一个本次运行内有效的取块凭据，供校验通过后确认。
+        envelope["receipt"] = request.app.state.verify.issue(result["index"])
+        return envelope
 
     @app.post("/v1/seek", tags=["verifier"], summary="把读点移到指定块（跳读并调和预读）")
     def seek_block(request: Request, body: SeekRequest) -> Dict[str, Any]:
@@ -197,6 +222,76 @@ def create_app(engine: Optional[PrefetchEngine] = None) -> FastAPI:
                      if gate_of(request.app.state.backend) is not None else None),
             "status": info["snapshot"],
         }
+
+    # ------------------------------------------------------------------
+    # Verification progress (待补扫清单)
+    # ------------------------------------------------------------------
+
+    @app.post(
+        "/v1/verify/confirm",
+        tags=["verify"],
+        summary="凭取块凭据确认一块校验通过（落盘成功后才计入进度）",
+    )
+    def confirm_block(request: Request, body: ConfirmRequest) -> Dict[str, Any]:
+        tracker: VerificationTracker = request.app.state.verify
+        try:
+            return tracker.confirm(body.receipt)
+        except UnknownReceiptError as exc:
+            raise HTTPException(
+                status_code=404,
+                detail={
+                    "code": "UNKNOWN_RECEIPT",
+                    "message": "receipt 不属于本次服务运行（凭据不持久化，重启即失效），"
+                    "请重新取块获得新凭据。",
+                    "receipt": body.receipt,
+                },
+            ) from exc
+        except ConfirmPersistError as exc:
+            # 写入失败：这次确认不计入进度，凭据仍然有效可重试。
+            raise HTTPException(
+                status_code=500,
+                detail={
+                    "code": "VERIFY_PERSIST_FAILED",
+                    "message": str(exc),
+                    "counted": False,
+                },
+            ) from exc
+
+    @app.get(
+        "/v1/verify/progress",
+        tags=["verify"],
+        summary="核验进度：已确认计数与未确认块的连续区间（待补扫清单）",
+    )
+    def verify_progress(request: Request) -> Dict[str, Any]:
+        return request.app.state.verify.progress()
+
+    @app.post(
+        "/v1/verify/reset",
+        tags=["verify"],
+        summary="清空核验进度并写回状态文件（已签发的凭据仍有效）",
+    )
+    def verify_reset(request: Request) -> Dict[str, Any]:
+        tracker: VerificationTracker = request.app.state.verify
+        try:
+            return tracker.reset()
+        except ConfirmPersistError as exc:
+            raise HTTPException(
+                status_code=500,
+                detail={
+                    "code": "VERIFY_PERSIST_FAILED",
+                    "message": str(exc),
+                    "counted": False,
+                },
+            ) from exc
+
+    @app.post(
+        "/v1/control/verify-io",
+        tags=["demo-control"],
+        summary="演示插桩：给确认落盘加延迟 / 武装一次性写入失败",
+    )
+    def verify_io_control(request: Request, body: VerifyIORequest) -> Dict[str, Any]:
+        tracker: VerificationTracker = request.app.state.verify
+        return tracker.set_demo_io(delay_ms=body.delay_ms, fail_next=body.fail_next)
 
     # ------------------------------------------------------------------
     # Demo controls for the pausable sample prefetch
